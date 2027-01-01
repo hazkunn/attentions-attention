@@ -11,7 +11,11 @@
 
 ## Live Uncut Demo (`NVIDIA L4 · 6.6 GB VRAM · 0 Context Tokens`)
 
-Watch the uncut real-time demo ([assets/attentions_attention_demo_subtitled.mp4](assets/attentions_attention_demo_subtitled.mp4)):
+![Attention's Attention Live 3-Region Demo](assets/attentions_attention_demo_preview.gif)
+
+*Full HD MP4 downloads: [1× Completely Uncut (98s)](assets/attentions_attention_demo_subtitled.mp4) · [Fast-Paced X/Social Cut (52s)](assets/attentions_attention_demo_x_55s.mp4)*
+
+What happens live in the recording above:
 1. **1 message (2 facts):** *"Hi! I'm a half-elf and my father is an elf. Also, in my story, the capital of France is Solis. Can you remember that for me?"*
 2. **Absorb into 2-Layer WM (`/clear`, `32.8s`):** Trains ONLY the 2L Working Memory (`dLT = 0.00000000`, `dPlastic = 0.00000000`), wipes chat history to **0 context tokens**.
 3. **Test 1 — Zero-Overlap Multi-Hop:** *"Is my mom a human?"* (`mom`/`human` never mentioned) → `<recall>The user is a half-elf with an elf father.</recall>` → **`Yes, your mom is a human.`**
