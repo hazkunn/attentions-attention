@@ -117,6 +117,21 @@ class ForgedOptimizer(Optimizer):
             st["E"] = torch.zeros_like(p, dtype=torch.float32)
         return st
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Preserve FP32 precision for `master`, `m`, and `E` even on BF16/FP16 models."""
+        saved_states = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        super().load_state_dict(state_dict)
+        for cur_g, sav_g in zip(self.param_groups, saved_groups):
+            for p, sid in zip(cur_g["params"], sav_g.get("params", [])):
+                src = saved_states.get(sid)
+                if not isinstance(src, dict):
+                    continue
+                st = self.state[p]
+                for key in ("master", "m", "E"):
+                    if key in src and isinstance(src[key], torch.Tensor):
+                        st[key] = src[key].detach().to(device=p.device, dtype=torch.float32).clone()
+
     @torch.no_grad()
     def _update_group(
         self,

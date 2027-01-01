@@ -22,7 +22,7 @@ import inspect
 import re
 import time
 import warnings
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -159,14 +159,14 @@ class WorkingMemoryBlock(nn.Module):
                 RuntimeWarning,
             )
         h_in = h.detach() if (self.training and self.straight_bwd) else h
-        h_f = h_in.float()
-        rel = h_f.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(max=1.0)
-        z = self.proj_in(h_f) if self.proj_in is not None else h_f
-        T = z.shape[1]
-        cos, sin = _build_rope(T, self.head_dim, self.rope_theta, z.device, torch.float32)
-        zw = z
-        device_type = "cuda" if z.is_cuda else "cpu"
+        device_type = "cuda" if h_in.is_cuda else "cpu"
         with torch.amp.autocast(device_type, enabled=False):
+            h_f = h_in.float()
+            rel = h_f.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(max=1.0)
+            z = self.proj_in(h_f) if self.proj_in is not None else h_f
+            T = z.shape[1]
+            cos, sin = _build_rope(T, self.head_dim, self.rope_theta, z.device, torch.float32)
+            zw = z
             for ly in self.layers:
                 zw = ly(zw, cos, sin)
             delta = zw - z
@@ -204,40 +204,48 @@ def _find_decoder_layers(model: nn.Module) -> nn.ModuleList:
 
 
 def _try_lt_clone_init(wm_block: WorkingMemoryBlock, layers: nn.ModuleList, tap_idx: int) -> bool:
-    """Copy weights from backbone layers[tap_idx+1:] when shapes match (Paper 2 LT-Clone Init)."""
+    """Copy weights from backbone layers[tap_idx+1:] when all shapes and float dtypes match."""
     if wm_block.proj_in is not None or wm_block.proj_out is not None:
         return False
     n_wm = len(wm_block.layers)
     if tap_idx + 1 + n_wm > len(layers):
         return False
-    cloned = False
+    src_layers = list(layers)[tap_idx + 1 : tap_idx + 1 + n_wm]
+    validated: List[Tuple[_WMLayer, Any, List[Tuple[nn.Linear, Any]]]] = []
+    for dst, src in zip(wm_block.layers, src_layers):
+        attn = getattr(src, "self_attn", None)
+        mlp = getattr(src, "mlp", None)
+        if attn is None or mlp is None:
+            return False
+        pairs = [
+            (dst.q_proj, getattr(attn, "q_proj", None)),
+            (dst.k_proj, getattr(attn, "k_proj", None)),
+            (dst.v_proj, getattr(attn, "v_proj", None)),
+            (dst.o_proj, getattr(attn, "o_proj", None)),
+            (dst.gate_proj, getattr(mlp, "gate_proj", None)),
+            (dst.up_proj, getattr(mlp, "up_proj", None)),
+            (dst.down_proj, getattr(mlp, "down_proj", None)),
+        ]
+        if any(
+            sp is None
+            or not hasattr(sp, "weight")
+            or not sp.weight.is_floating_point()
+            or sp.weight.shape != dp.weight.shape
+            for dp, sp in pairs
+        ):
+            return False
+        validated.append((dst, src, pairs))
     with torch.no_grad():
-        for dst, src in zip(wm_block.layers, list(layers)[tap_idx + 1 : tap_idx + 1 + n_wm]):
-            attn = getattr(src, "self_attn", None)
-            mlp = getattr(src, "mlp", None)
-            if attn is None or mlp is None:
-                return False
-            pairs = [
-                (dst.q_proj, getattr(attn, "q_proj", None)),
-                (dst.k_proj, getattr(attn, "k_proj", None)),
-                (dst.v_proj, getattr(attn, "v_proj", None)),
-                (dst.o_proj, getattr(attn, "o_proj", None)),
-                (dst.gate_proj, getattr(mlp, "gate_proj", None)),
-                (dst.up_proj, getattr(mlp, "up_proj", None)),
-                (dst.down_proj, getattr(mlp, "down_proj", None)),
-            ]
-            if any(sp is None or not hasattr(sp, "weight") or sp.weight.shape != dp.weight.shape for dp, sp in pairs):
-                return False
+        for dst, src, pairs in validated:
             for dp, sp in pairs:
                 dp.weight.copy_(sp.weight.detach().float())
             for dst_n, src_attr in (("in_norm1", "input_layernorm"), ("post_norm1", "post_attention_layernorm")):
                 sn = getattr(src, src_attr, None)
-                if sn is not None and hasattr(sn, "weight") and sn.weight.shape == getattr(dst, dst_n).shape:
+                if sn is not None and hasattr(sn, "weight") and sn.weight.is_floating_point() and sn.weight.shape == getattr(dst, dst_n).shape:
                     getattr(dst, dst_n).copy_(sn.weight.detach().float())
             dst.in_norm2.zero_()
             dst.post_norm2.zero_()
-            cloned = True
-    return cloned
+    return True
 
 
 def _parse_param_budget(target_params: Union[str, int]) -> int:
@@ -439,7 +447,7 @@ def _salience_weights(tokenizer, token_ids: List[int]) -> torch.Tensor:
 def _greedy_generate(model: nn.Module, tokenizer, prompt: str, max_new_tokens: int = 64, use_wm: bool = False) -> str:
     model.eval()
     in_dev = _input_device(model)
-    enc = tokenizer(prompt, return_tensors="pt").to(in_dev)
+    enc = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(in_dev)
     with wm_enabled(model, use_wm):
         out = model.generate(
             **enc,
@@ -551,8 +559,13 @@ def absorb(
     core_ref = next(layers[judge_idx].parameters())
     core_sum0 = float(core_ref.detach().float().sum().item())
 
-    backbone_dtype = core_ref.dtype
-    use_cuda = core_ref.is_cuda
+    # Pick first floating-point parameter for dtype (avoids uint8 Params4bit on 4-bit models)
+    dtype_ref = next(
+        (p for p in layers[judge_idx].parameters() if p.is_floating_point()),
+        next((p for p in model.parameters() if p.is_floating_point()), core_ref),
+    )
+    backbone_dtype = dtype_ref.dtype
+    use_cuda = dtype_ref.is_cuda
     use_amp = use_cuda and backbone_dtype in (torch.float16, torch.bfloat16)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and backbone_dtype == torch.float16))
 

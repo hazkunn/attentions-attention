@@ -25,6 +25,17 @@ What happens live in the recording above:
 
 ---
 
+## Quickstart (Local or 1-Click Colab)
+
+```bash
+git clone https://github.com/hazkunn/attentions-attention.git
+cd attentions-attention
+pip install -r requirements.txt
+python quickstart.py --model Qwen/Qwen2.5-3B-Instruct --target_params 100M
+```
+
+*(For the exact 3-region looped `Ouro-2.6B` + Paper 1 checkpoint `hazkun/ouro-2.6b-forged-lt-plastic` shown in the demo video above, open `demo_attentions_attention_colab_t4.ipynb` in Colab.)*
+
 ## 1-Call Drop-In APIs
 
 ### 1. Reversible Working Memory for Any HuggingFace LLM (`attentions_attention.py`)
@@ -96,6 +107,12 @@ pruned_frac = opt.prune_plastic()
 | RAG + Cross-Encoder Rerankers (Oracle $\tau^*$) | — | `92–97` | `66–77` | **`16–27`** | `163–169` | — |
 
 ---
+
+## Limitations & Caveats
+
+- **Per-user WM footprint:** At `102.8M` parameters in BF16, a Working Memory block is ~`205 MB`/user (scalable down to `10M` / `21 MB` via `target_params="10M"`, still larger than a rank-128 LoRA adapter).
+- **Short direct recall under 5 simultaneous notes:** Unseen multi-hop deductions hit `5/5` and controls hit `5/5`, while short direct queries dropped to `3/5` due to minimal 3-cue absorption diversity.
+- **35B MoE & dense backbones:** The `Qwen4-35B-A3B` transfer (`50/60`: `21/30` counterfactual recall, `29/30` real-world retention) used random-init WM on 15 facts; full LT-clone + 50-fact scaling and systematic benchmarks on non-looped dense Transformers remain ongoing work.
 
 ## Citation
 
