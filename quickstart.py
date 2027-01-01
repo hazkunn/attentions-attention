@@ -21,7 +21,10 @@ def main():
     ap.add_argument("--target_params", default="100M", help="WM parameter budget (e.g. 10M, 50M, 100M, 200M)")
     args = ap.parse_args()
 
-    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+    if torch.cuda.is_available():
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
     print(f"Loading {args.model} ({dtype})...")
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype, device_map="auto")
