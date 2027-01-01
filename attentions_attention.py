@@ -4,22 +4,24 @@ Paper 2: "Attention's Attention: Reversible Oscillating Working Memory and Auton
 Self-Dreaming for Clear-Context Recall in Looped Transformers"
 DOI: https://doi.org/10.5281/zenodo.25825547
 
-Quickstart (3 lines):
-    from attentions_attention import attach_working_memory, set_wm, absorb, recall_and_generate, reset_wm
+Quickstart:
+    from attentions_attention import finetune_wm, recall_and_generate, set_wm, reset_wm
 
-    model = attach_working_memory(model, target_params="100M", enabled=True)  # exact 0.00000000 zero-shock init
-    absorb(model, tokenizer, "I'm a half-elf and my father is an elf. In my story, France's capital is Solis.")
+    finetune_wm(model, tokenizer,
+        "I'm a half-elf and my father is an elf. In my story, the capital of France is Solis.",
+        target_params="100M", enabled=True, tap_layer="mid")
     recalled, answer = recall_and_generate(model, tokenizer, "Is my mom a human?")
-    set_wm(model, False)                                                     # toggle WM node OFF anytime
-    reset_wm(model)                                                          # exact 0.00000000 bit-for-bit reset
+    set_wm(model, False)  # toggle WM node OFF anytime (exact 0.00000000 logit diff)
+    reset_wm(model)       # instant bit-for-bit reset (exact 0.00000000 logit diff)
 """
 
 from __future__ import annotations
 
 import contextlib
-import copy
+import inspect
 import re
 import time
+import warnings
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -70,6 +72,7 @@ class _WMLayer(nn.Module):
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
+        assert self.head_dim % 2 == 0, f"head_dim ({self.head_dim}) must be even for RoPE."
         self.eps = eps
 
         self.in_norm1 = nn.Parameter(torch.ones(hidden_size))
@@ -117,12 +120,13 @@ class WorkingMemoryBlock(nn.Module):
         self.rope_theta = rope_theta
         self.enabled = True
         self.straight_bwd = True
+        self._warned_kv = False
 
-        # Ensure num_heads divides wm_dim cleanly
-        while wm_dim % num_heads != 0 and num_heads > 1:
+        while (wm_dim % num_heads != 0 or (wm_dim // num_heads) % 2 != 0) and num_heads > 1:
             num_heads //= 2
         self.num_heads = num_heads
         self.head_dim = wm_dim // num_heads
+        assert self.head_dim % 2 == 0, f"wm_dim ({wm_dim}) must yield an even head_dim."
         inter = intermediate_size or int(wm_dim * 2.75)
 
         self.proj_in = nn.Linear(in_dim, wm_dim, bias=False) if in_dim != wm_dim else None
@@ -147,6 +151,13 @@ class WorkingMemoryBlock(nn.Module):
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         if not self.enabled:
             return h
+        if not self.training and h.shape[1] == 1 and not self._warned_kv:
+            self._warned_kv = True
+            warnings.warn(
+                "WorkingMemoryBlock received T=1 during eval (likely model.generate(use_cache=True)). "
+                "Pass `use_cache=False` when generating with WM enabled, or use `recall_and_generate()`.",
+                RuntimeWarning,
+            )
         h_in = h.detach() if (self.training and self.straight_bwd) else h
         h_f = h_in.float()
         rel = h_f.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(max=1.0)
@@ -166,7 +177,17 @@ class WorkingMemoryBlock(nn.Module):
 
 
 def _find_decoder_layers(model: nn.Module) -> nn.ModuleList:
-    for path in ("model.layers", "transformer.h", "gpt_neox.layers", "layers"):
+    paths = (
+        "model.layers",
+        "model.language_model.layers",
+        "language_model.model.layers",
+        "transformer.h",
+        "gpt_neox.layers",
+        "model.decoder.layers",
+        "base_model.model.model.layers",
+        "layers",
+    )
+    for path in paths:
         cur: Any = model
         ok = True
         for attr in path.split("."):
@@ -178,12 +199,48 @@ def _find_decoder_layers(model: nn.Module) -> nn.ModuleList:
         if ok and isinstance(cur, nn.ModuleList) and len(cur) > 0:
             return cur
     raise ValueError(
-        "Could not locate Transformer layer stack (expected model.layers, transformer.h, or gpt_neox.layers)."
+        "Could not locate Transformer layer stack (tried model.layers, model.language_model.layers, transformer.h, etc.)."
     )
 
 
+def _try_lt_clone_init(wm_block: WorkingMemoryBlock, layers: nn.ModuleList, tap_idx: int) -> bool:
+    """Copy weights from backbone layers[tap_idx+1:] when shapes match (Paper 2 LT-Clone Init)."""
+    if wm_block.proj_in is not None or wm_block.proj_out is not None:
+        return False
+    n_wm = len(wm_block.layers)
+    if tap_idx + 1 + n_wm > len(layers):
+        return False
+    cloned = False
+    with torch.no_grad():
+        for dst, src in zip(wm_block.layers, list(layers)[tap_idx + 1 : tap_idx + 1 + n_wm]):
+            attn = getattr(src, "self_attn", None)
+            mlp = getattr(src, "mlp", None)
+            if attn is None or mlp is None:
+                return False
+            pairs = [
+                (dst.q_proj, getattr(attn, "q_proj", None)),
+                (dst.k_proj, getattr(attn, "k_proj", None)),
+                (dst.v_proj, getattr(attn, "v_proj", None)),
+                (dst.o_proj, getattr(attn, "o_proj", None)),
+                (dst.gate_proj, getattr(mlp, "gate_proj", None)),
+                (dst.up_proj, getattr(mlp, "up_proj", None)),
+                (dst.down_proj, getattr(mlp, "down_proj", None)),
+            ]
+            if any(sp is None or not hasattr(sp, "weight") or sp.weight.shape != dp.weight.shape for dp, sp in pairs):
+                return False
+            for dp, sp in pairs:
+                dp.weight.copy_(sp.weight.detach().float())
+            for dst_n, src_attr in (("in_norm1", "input_layernorm"), ("post_norm1", "post_attention_layernorm")):
+                sn = getattr(src, src_attr, None)
+                if sn is not None and hasattr(sn, "weight") and sn.weight.shape == getattr(dst, dst_n).shape:
+                    getattr(dst, dst_n).copy_(sn.weight.detach().float())
+            dst.in_norm2.zero_()
+            dst.post_norm2.zero_()
+            cloned = True
+    return cloned
+
+
 def _parse_param_budget(target_params: Union[str, int]) -> int:
-    """Parse human-readable parameter budgets like '10M', '50M', '100M', '0.2B', or raw int."""
     if isinstance(target_params, int):
         return target_params
     s = str(target_params).strip().upper().replace("_", "").replace(",", "")
@@ -198,8 +255,6 @@ def _parse_param_budget(target_params: Union[str, int]) -> int:
 
 
 def _solve_wm_dim(in_dim: int, target_params: int, num_layers: int) -> int:
-    """Solve for `wm_dim` (multiple of 64) whose total WM params match `target_params`."""
-    # Per layer: 4*d^2 (attn) + 3*2.75*d^2 (SwiGLU) = 12.25*d^2; plus 2*in_dim*d if d != in_dim
     best_d, best_err = 256, float("inf")
     for d in range(128, 8193, 64):
         inter = int(d * 2.75)
@@ -227,21 +282,10 @@ def attach_working_memory(
     """
     Attach a reversible zero-shock Working Memory node to ANY HuggingFace CausalLM
     (both standard 1-pass Transformers and looped Transformers with oscillating-wave routing).
-
-    Args:
-        model: Any HuggingFace CausalLM (`Ouro`, `Qwen`, `Llama`, `Mistral`, etc.).
-        target_params: Desired WM parameter budget, e.g. `"10M"`, `"50M"`, `"100M"`, `"200M"`, or int.
-            If omitted, defaults to `min(hidden_size, 2048)` (~102.8M for 2L @ 2048).
-        enabled: Initial ON/OFF state of the WM node (`True` = active, `False` = bypassed).
-        tap_layer: Layer index to tap (`"mid"` = semantic midpoint `len(layers) // 2`).
-        num_layers: Number of dense MHA+SwiGLU layers inside the WM node (default `2`).
-        total_loops: Recurrent passes per forward (`1` for standard LLMs; `4` for looped `Ouro-2.6B`).
-        tap_loops: 1-indexed loop passes where WM fires when `total_loops > 1` (default `(1, 3)`
-            = Paper 2's oscillating wave: WM active on Loops 1 & 3, bypassed on Loops 2 & 4 so
-            72 untouched LT layers act as the final output judge).
     """
-    if hasattr(model, "_wm_hook_handle") and model._wm_hook_handle is not None:
-        model._wm_hook_handle.remove()
+    for attr in ("_wm_hook_handle", "_wm_pre_hook_handle"):
+        if hasattr(model, attr) and getattr(model, attr) is not None:
+            getattr(model, attr).remove()
 
     layers = _find_decoder_layers(model)
     n_layers = len(layers)
@@ -249,7 +293,10 @@ def attach_working_memory(
     if not (0 <= tap_idx < n_layers):
         raise ValueError(f"tap_layer index {tap_idx} out of range for {n_layers} layers.")
 
-    hidden_size = getattr(getattr(model, "config", None), "hidden_size", None)
+    cfg = getattr(model, "config", None)
+    hidden_size = getattr(cfg, "hidden_size", None)
+    if hidden_size is None and hasattr(cfg, "text_config"):
+        hidden_size = getattr(cfg.text_config, "hidden_size", None)
     if hidden_size is None:
         for p in layers[tap_idx].parameters():
             if p.ndim == 1:
@@ -265,14 +312,19 @@ def attach_working_memory(
     else:
         target_dim = min(hidden_size, 2048)
 
+    inter_cfg = getattr(cfg, "intermediate_size", None)
+    inter_size = inter_cfg if (target_dim == hidden_size and isinstance(inter_cfg, int)) else None
+
     ref_param = next(layers[tap_idx].parameters())
     wm_block = WorkingMemoryBlock(
         in_dim=hidden_size,
         wm_dim=target_dim,
         num_layers=num_layers,
         num_heads=num_heads,
+        intermediate_size=inter_size,
         rope_theta=rope_theta,
     ).to(device=ref_param.device, dtype=torch.float32)
+    cloned = _try_lt_clone_init(wm_block, layers, tap_idx)
     wm_block.enabled = bool(enabled)
     wm_block.snapshot_init()
 
@@ -289,25 +341,20 @@ def attach_working_memory(
             return (wm_block(output[0]),) + output[1:]
         return wm_block(output)
 
-    handle = layers[tap_idx].register_forward_hook(_hook)
-    # Reset loop counter cleanly at the start of every forward pass on standard 1-pass or looped models
-    if hasattr(model, "_wm_pre_hook_handle") and model._wm_pre_hook_handle is not None:
-        model._wm_pre_hook_handle.remove()
-
     def _reset_loop_hook(_module, _inputs):
         loop_state["call"] = 0
 
-    pre_handle = model.register_forward_pre_hook(_reset_loop_hook)
     model.wm_block = wm_block
-    model._wm_hook_handle = handle
-    model._wm_pre_hook_handle = pre_handle
+    model._wm_hook_handle = layers[tap_idx].register_forward_hook(_hook)
+    model._wm_pre_hook_handle = model.register_forward_pre_hook(_reset_loop_hook)
     model._wm_tap_idx = tap_idx
     model._wm_loop_state = loop_state
     n_wm = sum(p.numel() for p in wm_block.parameters())
     wave_str = f"oscillating wave (loops {sorted(active_loops)}/{total_loops})" if total_loops > 1 else "midpoint single-pass"
+    init_str = "lt_clone" if cloned else "zero_shock_rand"
     print(
-        f"[Attention's Attention] Attached WM node at layer {tap_idx + 1}/{n_layers} ({wave_str}) | "
-        f"params={n_wm / 1e6:.2f}M ({n_wm * 2 / 1e6:.1f} MB BF16) | wm_dim={target_dim} | enabled={enabled}"
+        f"[Attention's Attention] Attached WM node at layer {tap_idx + 1}/{n_layers} ({wave_str}, init={init_str}) | "
+        f"params={n_wm / 1e6:.2f}M ({n_wm * 4 / 1e6:.1f} MB FP32) | wm_dim={target_dim} | enabled={enabled}"
     )
     return model
 
@@ -321,7 +368,6 @@ def set_wm(model: nn.Module, enabled: bool) -> None:
 
 @contextlib.contextmanager
 def wm_enabled(model: nn.Module, enabled: bool = True):
-    """Temporarily enable or bypass the attached Working Memory block."""
     if not hasattr(model, "wm_block"):
         yield
         return
@@ -341,21 +387,43 @@ def reset_wm(model: nn.Module) -> None:
     model.wm_block.reset()
 
 
-def _format_recall_prompt(tokenizer, question: str) -> str:
+def _input_device(model: nn.Module) -> torch.device:
+    if hasattr(model, "get_input_embeddings") and model.get_input_embeddings() is not None:
+        return model.get_input_embeddings().weight.device
+    return next(model.parameters()).device
+
+
+def _safe_pad_id(tokenizer) -> int:
+    pid = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(pid, int):
+        return pid
+    eid = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eid, (list, tuple)) and eid:
+        return int(eid[0])
+    if isinstance(eid, int):
+        return eid
+    return 0
+
+
+def _apply_chat(tokenizer, user_text: str) -> str:
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        base = tokenizer.apply_chat_template(
-            [{"role": "user", "content": question}], tokenize=False, add_generation_prompt=True
-        )
-        return base + "<recall>\nMemory: "
-    return f"User: {question}\nAssistant:\n<recall>\nMemory: "
+        kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        try:
+            sig = inspect.signature(tokenizer.apply_chat_template)
+            if "enable_thinking" in sig.parameters:
+                kwargs["enable_thinking"] = False
+        except Exception:
+            pass
+        return tokenizer.apply_chat_template([{"role": "user", "content": user_text}], **kwargs)
+    return f"User: {user_text}\nAssistant: "
+
+
+def _format_recall_prompt(tokenizer, question: str) -> str:
+    return _apply_chat(tokenizer, question) + "<recall>\nMemory: "
 
 
 def _format_chat_prompt(tokenizer, user_text: str) -> str:
-    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": user_text}], tokenize=False, add_generation_prompt=True
-        )
-    return f"User: {user_text}\nAssistant: "
+    return _apply_chat(tokenizer, user_text)
 
 
 def _salience_weights(tokenizer, token_ids: List[int]) -> torch.Tensor:
@@ -370,15 +438,15 @@ def _salience_weights(tokenizer, token_ids: List[int]) -> torch.Tensor:
 @torch.no_grad()
 def _greedy_generate(model: nn.Module, tokenizer, prompt: str, max_new_tokens: int = 64, use_wm: bool = False) -> str:
     model.eval()
-    device = next(model.wm_block.parameters()).device
-    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    in_dev = _input_device(model)
+    enc = tokenizer(prompt, return_tensors="pt").to(in_dev)
     with wm_enabled(model, use_wm):
         out = model.generate(
             **enc,
             max_new_tokens=max_new_tokens,
             do_sample=False,
             use_cache=(not use_wm),
-            pad_token_id=tokenizer.eos_token_id,
+            pad_token_id=_safe_pad_id(tokenizer),
         )
     gen_ids = out[0, enc["input_ids"].shape[1] :]
     return tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
@@ -392,6 +460,10 @@ def _self_dream_cards(model: nn.Module, tokenizer, raw_text: str) -> List[Tuple[
         "Rules:\n"
         "- NOTE must be concise third-person (start with 'The user...' or 'In the user\\'s story,...', never 'I'/'my').\n"
         "- CUE1 and CUE2 must be natural general questions about that topic (if it's a story fact, start cues with 'In my story,').\n"
+        "Example input: \"My dog Mochi is a Shiba Inu. Also in my story, Mars is green.\"\n"
+        "Example output:\n"
+        "The user has a Shiba Inu dog named Mochi. || Tell me about my pet. || What kind of dog do I have?\n"
+        "In the user's story, Mars is green. || In my story, what color is Mars? || In my story, tell me about Mars.\n"
         f"Input: \"{raw_text}\"\nOutput:",
     )
     out = _greedy_generate(model, tokenizer, prompt, max_new_tokens=110, use_wm=False)
@@ -423,10 +495,9 @@ def absorb(
 ) -> dict:
     """
     Absorb a session message or explicit `(note, [cues])` cards into Working Memory.
-
     - Trains ONLY `model.wm_block` using straight 1-hop truncated backpropagation.
-    - Base model weights remain 100% frozen (`core_drift == 0.0`).
-    - Includes disjoint real-world silence anchors so plain real-world queries stay silent.
+    - Handles FP16 GradScaler, BF16 autocast, and multi-GPU `device_map="auto"`.
+    - Verifies `core_drift == 0.0` on downstream judge layers (`layers[tap_idx + 1]`).
     """
     if not hasattr(model, "wm_block"):
         raise RuntimeError("No Working Memory attached. Call attach_working_memory(model) first.")
@@ -444,24 +515,26 @@ def absorb(
     if use_silence_anchors:
         for sq in (silence_anchors or SILENCE_ANCHORS):
             items.append((_format_recall_prompt(tokenizer, sq), "none.\n"))
+    if not items:
+        raise ValueError("absorb() received 0 training items (provide non-empty text_or_cards or enable silence anchors).")
 
-    device = next(model.wm_block.parameters()).device
-    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    in_dev = _input_device(model)
+    pad_id = _safe_pad_id(tokenizer)
     xs, ys, idxs, ws = [], [], [], []
     for p_str, t_str in items:
         p_ids = tokenizer.encode(p_str, add_special_tokens=False)
         a_ids = tokenizer.encode(t_str, add_special_tokens=False)
         full = p_ids + a_ids
         xs.append(torch.tensor(full[:-1], dtype=torch.long))
-        ys.append(torch.tensor(full[1:], dtype=torch.long, device=device))
-        idxs.append(torch.arange(len(p_ids) - 1, len(full) - 1, dtype=torch.long, device=device))
-        ws.append(_salience_weights(tokenizer, a_ids).to(device))
+        ys.append(torch.tensor(full[1:], dtype=torch.long))
+        idxs.append(torch.arange(len(p_ids) - 1, len(full) - 1, dtype=torch.long))
+        ws.append(_salience_weights(tokenizer, a_ids))
 
     max_t = max(x.numel() for x in xs)
-    x_b = torch.full((len(xs), max_t), pad_id, dtype=torch.long, device=device)
-    attn_mask = torch.zeros((len(xs), max_t), dtype=torch.long, device=device)
+    x_b = torch.full((len(xs), max_t), pad_id, dtype=torch.long, device=in_dev)
+    attn_mask = torch.zeros((len(xs), max_t), dtype=torch.long, device=in_dev)
     for i, x in enumerate(xs):
-        x_b[i, : x.numel()] = x.to(device)
+        x_b[i, : x.numel()] = x.to(in_dev)
         attn_mask[i, : x.numel()] = 1
 
     # Freeze backbone, unfreeze ONLY wm_block
@@ -472,10 +545,16 @@ def absorb(
         p.requires_grad_(True)
         (p_norm if "norm2" in name else p_proj).append(p)
 
-    # Checksum one backbone weight to prove zero drift
+    # Checksum a downstream judge layer AFTER the detach point (where gradients actually flow)
     layers = _find_decoder_layers(model)
-    core_ref = next(layers[0].parameters())
+    judge_idx = min(getattr(model, "_wm_tap_idx", 0) + 1, len(layers) - 1)
+    core_ref = next(layers[judge_idx].parameters())
     core_sum0 = float(core_ref.detach().float().sum().item())
+
+    backbone_dtype = core_ref.dtype
+    use_cuda = core_ref.is_cuda
+    use_amp = use_cuda and backbone_dtype in (torch.float16, torch.bfloat16)
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and backbone_dtype == torch.float16))
 
     opt = torch.optim.AdamW(
         [{"params": p_norm, "lr": lr_norm}, {"params": p_proj, "lr": lr_proj}],
@@ -488,16 +567,24 @@ def absorb(
 
     for st in range(1, steps + 1):
         opt.zero_grad(set_to_none=True)
-        out = model(input_ids=x_b, attention_mask=attn_mask, use_cache=False)
-        logits = out.logits
-        losses = []
-        for bi in range(len(items)):
-            ce = F.cross_entropy(logits[bi, idxs[bi], :].float(), ys[bi][idxs[bi]], reduction="none")
-            losses.append((ce * ws[bi]).mean())
-        loss = torch.stack(losses).mean()
-        loss.backward()
+        amp_ctx = torch.amp.autocast("cuda", dtype=backbone_dtype) if use_amp else contextlib.nullcontext()
+        with amp_ctx:
+            out = model(input_ids=x_b, attention_mask=attn_mask, use_cache=False)
+            logits = out.logits
+            ldev = logits.device
+            losses = []
+            for bi in range(len(items)):
+                ix = idxs[bi].to(ldev)
+                ce = F.cross_entropy(logits[bi, ix, :].float(), ys[bi].to(ldev)[ix], reduction="none")
+                losses.append((ce * ws[bi].to(ldev)).mean())
+            loss = torch.stack(losses).mean()
+        if not torch.isfinite(loss):
+            continue
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(p_norm + p_proj, 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         last_loss = float(loss.item())
         ran_steps = st
         if verbose and (st in (1, 5, 10, steps) or last_loss <= stop_loss):
@@ -524,8 +611,8 @@ def recall_and_generate(
     max_new_tokens: int = 64,
 ) -> Tuple[str, str]:
     """
-    Zero-context two-stage inference:
-      1. Query-conditioned `<recall>` with WM enabled (`wm_enabled=True`).
+    Zero-chat-history two-stage inference:
+      1. Query-conditioned `<recall>` with WM enabled (`wm_enabled=True`, `use_cache=False`).
       2. Final reasoning & reply by the untouched backbone (`wm_enabled=False`).
     """
     rec_raw = _greedy_generate(model, tokenizer, _format_recall_prompt(tokenizer, question), max_new_tokens=48, use_wm=True)
